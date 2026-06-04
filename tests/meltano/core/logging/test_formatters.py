@@ -74,6 +74,22 @@ class TestLogFormatters:
         monkeypatch.delenv("FORCE_COLOR", raising=False)
 
     @pytest.fixture
+    def isolated_logger(self):
+        """A stdlib logger whose level is restored after the test.
+
+        Some formatters consult the logger level (e.g. ``filter_by_level``), so
+        the plain formatter tests need to set it. Stdlib loggers are global
+        singletons, so the level is restored afterwards to avoid leaking state
+        into other tests that share the ``test`` logger name.
+        """
+        logger = logging.getLogger("test")  # noqa: TID251
+        original_level = logger.level
+        try:
+            yield logger
+        finally:
+            logger.setLevel(original_level)
+
+    @pytest.fixture
     def record(self):
         return logging.LogRecord(
             name="test",
@@ -280,16 +296,131 @@ class TestLogFormatters:
         message_dict = json.loads(output)
         assert "locals" not in message_dict["exception"][0]["frames"][0]
 
-    def test_plain_formatter(self, record) -> None:
+    def test_google_cloud_logging_formatter_severity_and_message(self, record) -> None:
+        formatter = formatters.google_cloud_logging_formatter()
+        message_dict = json.loads(formatter.format(record))
+
+        # GCL special fields are present...
+        assert message_dict["severity"] == "INFO"
+        assert message_dict["message"] == "test"
+        assert "timestamp" in message_dict
+
+        # ...and the structlog-native keys they replace are gone.
+        assert "level" not in message_dict
+        assert "event" not in message_dict
+
+    def test_google_cloud_logging_formatter_severity_levels(self) -> None:
+        formatter = formatters.google_cloud_logging_formatter()
+        for level, severity in (
+            (logging.DEBUG, "DEBUG"),
+            (logging.INFO, "INFO"),
+            (logging.WARNING, "WARNING"),
+            (logging.ERROR, "ERROR"),
+            (logging.CRITICAL, "CRITICAL"),
+        ):
+            record = logging.LogRecord(
+                name="test",
+                level=level,
+                pathname="/path/to/my_module.py",
+                lineno=1,
+                msg="test",
+                args=None,
+                exc_info=None,
+            )
+            message_dict = json.loads(formatter.format(record))
+            assert message_dict["severity"] == severity
+
+    def test_google_cloud_logging_formatter_source_location(self, record) -> None:
+        # Without callsite parameters there is no source location.
+        formatter = formatters.google_cloud_logging_formatter()
+        message_dict = json.loads(formatter.format(record))
+        assert "logging.googleapis.com/sourceLocation" not in message_dict
+
+        # With callsite parameters the source location is populated.
+        formatter = formatters.google_cloud_logging_formatter(
+            callsite_parameters=True,
+        )
+        message_dict = json.loads(formatter.format(record))
+        source_location = message_dict["logging.googleapis.com/sourceLocation"]
+        assert source_location["file"] == "/path/to/my_module.py"
+        assert source_location["line"] == "1"
+        assert source_location["function"] == "my_func"
+
+    def test_google_cloud_logging_formatter_partial_source_location(self) -> None:
+        # Only the present callsite fields are included.
+        event_dict = formatters._google_cloud_logging_processor(
+            None,
+            "info",
+            {"event": "test", "level": "info", "pathname": "/a.py", "lineno": 10},
+        )
+        source_location = event_dict["logging.googleapis.com/sourceLocation"]
+        assert source_location == {"file": "/a.py", "line": "10"}
+        assert "function" not in source_location
+
+    def test_google_cloud_logging_formatter_no_source_location(self) -> None:
+        # No callsite fields means no sourceLocation key at all.
+        event_dict = formatters._google_cloud_logging_processor(
+            None,
+            "info",
+            {"event": "test", "level": "info"},
+        )
+        assert "logging.googleapis.com/sourceLocation" not in event_dict
+
+    def test_google_cloud_logging_formatter_function_only(self) -> None:
+        # Only func_name present, and no level or event keys: the remaining
+        # source location field is included and nothing else is mapped.
+        event_dict = formatters._google_cloud_logging_processor(
+            None,
+            "info",
+            {"func_name": "my_func"},
+        )
+        assert event_dict["logging.googleapis.com/sourceLocation"] == {
+            "function": "my_func",
+        }
+        assert "severity" not in event_dict
+        assert "message" not in event_dict
+
+    def test_google_cloud_logging_formatter_exception(
+        self,
+        record_with_exception,
+    ) -> None:
+        formatter = formatters.google_cloud_logging_formatter()
+        message_dict = json.loads(formatter.format(record_with_exception))
+
+        assert message_dict["severity"] == "ERROR"
+        assert message_dict["message"] == "test"
+
+        exception_list = message_dict["exception"]
+        assert isinstance(exception_list, list)
+        assert exception_list[0]["exc_type"] == "ValueError"
+        assert exception_list[0]["exc_value"] == "Not a real error"
+
+        formatter = formatters.google_cloud_logging_formatter(dict_tracebacks=False)
+        message_dict = json.loads(formatter.format(record_with_exception))
+        assert "exception" not in message_dict
+
+    def test_google_cloud_logging_formatter_locals(
+        self,
+        record_with_exception,
+    ) -> None:
+        formatter = formatters.google_cloud_logging_formatter(show_locals=True)
+        message_dict = json.loads(formatter.format(record_with_exception))
+        assert "locals" in message_dict["exception"][0]["frames"][0]
+
+        formatter = formatters.google_cloud_logging_formatter(show_locals=False)
+        message_dict = json.loads(formatter.format(record_with_exception))
+        assert "locals" not in message_dict["exception"][0]["frames"][0]
+
+    def test_plain_formatter(self, record, isolated_logger) -> None:
         formatter = formatters.plain_formatter(fmt="%(levelname)s %(name)s")
-        formatter.logger = logging.getLogger("test")  # noqa: TID251
+        formatter.logger = isolated_logger
         formatter.logger.setLevel(logging.INFO)
         output = formatter.format(record)
         assert output == "INFO test"
 
-    def test_plain_formatter_drop_event(self, record) -> None:
+    def test_plain_formatter_drop_event(self, record, isolated_logger) -> None:
         formatter = formatters.plain_formatter(fmt="%(levelname)s %(name)s")
-        formatter.logger = logging.getLogger("test")  # noqa: TID251
+        formatter.logger = isolated_logger
         formatter.logger.setLevel(logging.WARNING)
 
         with pytest.raises(structlog.exceptions.DropEvent):
